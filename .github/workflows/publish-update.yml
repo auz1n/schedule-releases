@@ -1,0 +1,97 @@
+name: Verify APK and publish update manifest
+on:
+  release:
+    types: [published, edited, released]
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-update.yml']
+permissions:
+  contents: write
+concurrency:
+  group: schedule-update-manifest
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'build-tools;35.0.0'
+      - name: Fetch latest published APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$RUNNER_TEMP/release.json"
+          python3 - <<'PY'
+          import json, os, re, pathlib
+          tmp=pathlib.Path(os.environ['RUNNER_TEMP'])
+          r=json.loads((tmp/'release.json').read_text())
+          tag=r['tag_name']
+          if r['draft'] or r['prerelease'] or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+',tag):
+              raise SystemExit('Not a stable release')
+          filename='Schedule-'+tag[1:]+'.apk'
+          assets=[a for a in r['assets'] if a['name']==filename and a['state']=='uploaded']
+          if len(assets)!=1: raise SystemExit('Expected exactly one uploaded APK')
+          a=assets[0]
+          expected='https://github.com/'+os.environ['GITHUB_REPOSITORY']+'/releases/download/'+tag+'/'+filename
+          if a['browser_download_url']!=expected: raise SystemExit('Unexpected asset URL')
+          if not 0<a['size']<=50*1024*1024: raise SystemExit('APK size out of range')
+          (tmp/'asset.json').write_text(json.dumps({'tag':tag,'name':filename,'url':expected,'size':a['size'],'digest':a.get('digest')}))
+          PY
+          TAG=$(jq -r .tag "$RUNNER_TEMP/asset.json")
+          NAME=$(jq -r .name "$RUNNER_TEMP/asset.json")
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$NAME" --output "$RUNNER_TEMP/verified.apk"
+      - name: Verify package identity, version and signing certificate
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          "$BT/apksigner" verify --verbose --print-certs --min-sdk-version 26 "$RUNNER_TEMP/verified.apk" > "$RUNNER_TEMP/signature.txt"
+          "$BT/aapt" dump badging "$RUNNER_TEMP/verified.apk" > "$RUNNER_TEMP/badging.txt"
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib,re
+          tmp=pathlib.Path(os.environ['RUNNER_TEMP'])
+          asset=json.loads((tmp/'asset.json').read_text())
+          apk=tmp/'verified.apk'
+          sha=hashlib.sha256(apk.read_bytes()).hexdigest()
+          if apk.stat().st_size!=asset['size']: raise SystemExit('Size mismatch')
+          if asset['digest'] and asset['digest']!='sha256:'+sha: raise SystemExit('GitHub digest mismatch')
+          certs=re.findall(r'^Signer #\d+ certificate SHA-256 digest: ([a-fA-F0-9]{64})\s*$',(tmp/'signature.txt').read_text(),re.M)
+          if [x.lower() for x in certs]!=['1dce40e240c5b38e882b00e6598c0340f9a4394ef5bfdd3ce05eb0bcc1ba1609']:
+              raise SystemExit('Wrong release signing certificate')
+          badging=(tmp/'badging.txt').read_text()
+          m=re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'",badging,re.M)
+          if not m: raise SystemExit('Package metadata missing')
+          app,code,version=m.groups();code=int(code)
+          if app!='ru.schedule9a' or version!=asset['tag'][1:] or not 1<=code<=2100000000: raise SystemExit('Package metadata mismatch')
+          if "sdkVersion:'26'" not in badging: raise SystemExit('Android 8 compatibility changed')
+          manifest={'schema':1,'applicationId':app,'versionCode':code,'versionName':version,'apkUrl':asset['url'],'sha256':sha,'sizeBytes':apk.stat().st_size}
+          path=pathlib.Path('latest.json')
+          if path.exists():
+              old=json.loads(path.read_text())
+              if code<old['versionCode']: raise SystemExit('Refusing to downgrade the update channel')
+              if code==old['versionCode']:
+                  if manifest!=old: raise SystemExit('Refusing to replace an already published version')
+                  print('Current manifest already verified; no change')
+                  raise SystemExit(0)
+          path.write_text(json.dumps(manifest,indent=2)+'\n')
+          print('Verified update:',version,sha)
+          PY
+      - name: Commit verified manifest
+        run: |
+          set -euo pipefail
+          git add latest.json
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Publish verified Schedule update manifest'
+          git push origin HEAD:main
