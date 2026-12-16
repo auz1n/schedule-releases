@@ -1,0 +1,64 @@
+name: Publish verified Schedule 1.3.6
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-136.yml']
+permissions:
+  contents: write
+concurrency:
+  group: schedule-update-manifest
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Fetch signed public distribution artifact
+        env:
+          APK_ARCHIVE_URL: 'https://sdmntprdenmarkeast.oaiusercontent.com/files/00000000-6534-8210-9e8b-cda18514949e/raw?se=2026-12-16T21%3A06%3A56Z&sp=r&sv=2026-06-06&sr=b&scid=9be0ce01-8e15-5826-b38e-4491d2f14e5a&skoid=697a5987-0cd9-4222-b5b8-500b90fa271b&sktid=a48cca56-e6da-484e-a814-9c849652bcb3&skt=2026-12-16T04%3A38%3A30Z&ske=2026-12-17T04%3A38%3A30Z&sks=b&skv=2026-06-06&sig=o/oJGViMCDnghro2jvDjMOghcz4rf3aRD6UBHic6Dso%3D'
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$APK_ARCHIVE_URL"
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 "$APK_ARCHIVE_URL" -o "$RUNNER_TEMP/signed.zip"
+          python3 - <<'PY'
+          import hashlib, os, pathlib, zipfile
+          t=pathlib.Path(os.environ['RUNNER_TEMP'])
+          with zipfile.ZipFile(t/'signed.zip') as z:
+              assert z.namelist()==['Schedule-1.3.6.apk']
+              b=z.read('Schedule-1.3.6.apk')
+          assert len(b)>0
+          assert hashlib.sha256(b).hexdigest()=='8d4973e4aff3f49ec0ae8eded99dde81d2bebc0d023d5e573a156058dcbc854d'
+          (t/'Schedule-1.3.6.apk').write_bytes(b)
+          PY
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Publish APK and verify downloaded asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! gh release view v1.3.6 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create v1.3.6 "$RUNNER_TEMP/Schedule-1.3.6.apk" --repo "$GITHUB_REPOSITORY" --target main --title "Schedule 1.3.6" --notes "Восстановлен дизайн виджета, добавлена палитра HSV и исправлено кеширование обновлений." --latest
+          fi
+          gh release download v1.3.6 --repo "$GITHUB_REPOSITORY" --pattern Schedule-1.3.6.apk --output "$RUNNER_TEMP/downloaded.apk"
+          echo "8d4973e4aff3f49ec0ae8eded99dde81d2bebc0d023d5e573a156058dcbc854d  $RUNNER_TEMP/downloaded.apk" | sha256sum -c
+          gh release view v1.3.6 --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName | jq -e '(.isDraft|not) and (.isPrerelease|not) and .tagName=="v1.3.6"'
+      - name: Publish checked update manifest
+        run: |
+          set -euo pipefail
+          git pull --ff-only origin main
+          python3 - <<'PY'
+          import json,pathlib
+          p=pathlib.Path('latest.json')
+          old=json.loads(p.read_text())
+          manifest={'schema':1,'applicationId':'ru.schedule9a','versionCode':21,'versionName':'1.3.6','apkUrl':'https://github.com/auz1n/schedule-releases/releases/download/v1.3.6/Schedule-1.3.6.apk','sha256':'8d4973e4aff3f49ec0ae8eded99dde81d2bebc0d023d5e573a156058dcbc854d','sizeBytes':int(__import__('os').stat(__import__('os').environ['RUNNER_TEMP']+'/downloaded.apk').st_size)}
+          assert old['versionCode']==20 or old==manifest, 'Unexpected update manifest; refusing overwrite'
+          p.write_text(json.dumps(manifest,indent=2)+'\n')
+          PY
+          git add latest.json
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Publish verified Schedule 1.3.6 update'
+          git push origin HEAD:main
